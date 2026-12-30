@@ -1,0 +1,37 @@
+{
+  "manifestVersion": 2,
+  "id": "lsf-slurm-monitor",
+  "name": "LSF Slurm Monitor",
+  "version": "0.1.0",
+  "description": "Monitor LSF and Slurm jobs in the active workspace.",
+  "engines": {
+    "orca": ">=1.4.259"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "monitor",
+        "title": "LSF & Slurm",
+        "icon": "activity",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "terminal:send"
+    },
+    {
+      "kind": "terminal:read"
+    }
+  ],
+  "license": "MIT",
+  "repository": "https://github.com/EDATECHPAPA/orca-lsf-slurm-monitor"
+}
