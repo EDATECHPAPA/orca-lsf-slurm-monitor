@@ -1,0 +1,34 @@
+name: Validate Plugin
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Validate manifest
+        run: node .github/ci/validate-manifest.mjs
+
+      - name: TypeScript check
+        run: npx --yes --package=typescript tsc -p .github/ci/tsconfig.ci.json
+
+      - name: Run unit tests
+        run: |
+          if command -v orca >/dev/null 2>&1; then
+            orca plugin validate . --json
+            orca plugin check . --json
+            orca plugin test . --json
+          else
+            npx --yes --package=tsx tsx --tsconfig .github/ci/tsconfig.ci.json --import ./.github/ci/register-orca.mjs --test src/monitor.test.ts src/worker.test.ts src/panel.test.tsx
+          fi
