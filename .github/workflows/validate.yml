@@ -20,8 +20,11 @@ jobs:
       - name: Validate manifest
         run: node .github/ci/validate-manifest.mjs
 
+      - name: Install TypeScript and Node types
+        run: npm install --no-save --no-package-lock typescript @types/node
+
       - name: TypeScript check
-        run: npx --yes --package=typescript tsc -p .github/ci/tsconfig.ci.json
+        run: npx tsc -p .github/ci/tsconfig.ci.json
 
       - name: Run unit tests
         run: |

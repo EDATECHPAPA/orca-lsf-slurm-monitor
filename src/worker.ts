@@ -92,12 +92,13 @@ export function buildQueryCommand(
     `u="\${USER:-$(id -un 2>/dev/null || whoami 2>/dev/null || true)}"`,
     `to=""`,
     `if command -v timeout >/dev/null 2>&1 && timeout 1 true 2>/dev/null; then to=${options.commandTimeoutSec}; fi`,
-    `run_cmd() { k="$1"; shift; printf '\\n%s_%s_BEGIN\\n' "$t" "$k" >> "$out"; if command -v "$k" >/dev/null 2>&1; then if [ -n "$to" ]; then timeout "$to" "$@" >> "$out" 2>"$tmp/$k.err"; else "$@" >> "$out" 2>"$tmp/$k.err"; fi; rc=$?; else rc=127; fi; printf '\\n%s_%s_END_%s\\n%s_%s_ERR_BEGIN\\n' "$t" "$k" "$rc" "$t" "$k" >> "$out"; cat "$tmp/$k.err" >> "$out" 2>/dev/null || true; printf '\\n%s_%s_ERR_END\\n' "$t" "$k" >> "$out"; }`,
+    `run_cmd() { k="$1"; shift; out="$tmp/$k.frame"; : > "$out"; printf '\\n%s_%s_BEGIN\\n' "$t" "$k" >> "$out"; if command -v "$k" >/dev/null 2>&1; then if [ -n "$to" ]; then timeout "$to" "$@" >> "$out" 2>"$tmp/$k.err"; else "$@" >> "$out" 2>"$tmp/$k.err"; fi; rc=$?; else rc=127; fi; printf '\\n%s_%s_END_%s\\n%s_%s_ERR_BEGIN\\n' "$t" "$k" "$rc" "$t" "$k" >> "$out"; cat "$tmp/$k.err" >> "$out" 2>/dev/null || true; printf '\\n%s_%s_ERR_END\\n' "$t" "$k" >> "$out"; cat "$out" >> "$tmp/all"; cat "$out"; }`,
     bjobsCmd,
     bqueuesCmd,
     squeueCmd,
     sacctCmd,
     sinfoCmd,
+    `out="$tmp/all"`,
     `total=$(wc -l < "$out" | tr -d ' \\t')`,
     `if [ "\${total:-0}" -le ${options.chunkLines} ]; then printf '\\n%s_INLINE_%s\\n' "$t" "\${total:-0}"; cat "$out"; printf '\\n%s_DONE\\n' "$t"; else printf '\\n%s_CHUNKED_%s\\n' "$t" "$total"; while IFS= read -r req; do req=\${req%"$cr"}; case "$req" in QUIT) break ;; CHUNK:*) rest=\${req#CHUNK:}; cid=\${rest%%:*}; range=\${rest#*:}; start=\${range%%:*}; end=\${range#*:}; printf '\\n%s_CHUNK_%s_BEGIN\\n' "$t" "$cid"; sed -n "\${start},\${end}p" "$out"; printf '%s_CHUNK_%s_END\\n' "$t" "$cid" ;; esac; done; fi`
   ].join('; ')
@@ -105,7 +106,7 @@ export function buildQueryCommand(
   return `sh -c ${shellQuote(script)}`
 }
 
-export function parseCommandOutputs(text: string, token: string): Record<string, { code: number; output: string }> {
+export function parseCommandOutputs(text: string, token: string, salvageIncomplete = false): Record<string, { code: number; output: string }> {
   const outputs: Record<string, { code: number; output: string }> = {}
   for (const key of COMMAND_KEYS) {
     const match = text.match(new RegExp(`(?:^|\\n)${token}_${key}_BEGIN[ \\t]*\\n([\\s\\S]*?)\\n${token}_${key}_END_(\\d+)(?:\\s|$)`))
@@ -117,6 +118,14 @@ export function parseCommandOutputs(text: string, token: string): Record<string,
       outputs[key] = {
         code,
         output: code === 0 ? outText : (errText || outText.trim() || (code === 124 ? 'command timed out' : ''))
+      }
+    } else if (salvageIncomplete) {
+      const begin = text.match(new RegExp(`(?:^|\\n)${token}_${key}_BEGIN[ \\t]*\\n`))
+      if (begin && begin.index !== undefined) {
+        const remainder = text.slice(begin.index + begin[0].length)
+        // Only complete lines are safe to parse at a truncated boundary.
+        const lastNewline = remainder.lastIndexOf('\n')
+        if (lastNewline >= 0) outputs[key] = { code: 0, output: remainder.slice(0, lastNewline) }
       }
     }
   }
@@ -236,16 +245,20 @@ export default function activate(orca: OrcaWorkerApi, options?: WorkerOptions): 
       phase = 'waiting for remote shell'
       let pollMs = basePollIntervalMs
       let lastText = ''
+      let lastTruncated = false
+      const liveOutputs: Record<string, { code: number; output: string }> = {}
       let sawProtocolMarker = false
       const markerRe = new RegExp(`(?:^|\\n)${token}_(?:INLINE_\\d+|CHUNKED_\\d+|DONE|(?:${COMMAND_KEYS.join('|')})_BEGIN)(?:\\s|$)`)
       const chunkedRe = new RegExp(`(?:^|\\n)${token}_CHUNKED_(\\d+)(?:\\s|$)`)
       const inlineRe = new RegExp(`(?:^|\\n)${token}_INLINE_(\\d+)(?:\\s|$)`)
-      const doneRe = new RegExp(`(?:^|\\n)${token}_(?:DONE|sinfo_ERR_END)(?:\\s|$)`)
+      const doneRe = new RegExp(`(?:^|\\n)${token}_DONE(?:\\s|$)`)
 
       while (Date.now() < deadline && !signal.aborted) {
         const result = await readTerminalWithRetry(orca, terminalId, signal, deadline, maxReadRetries)
         const text = stripTerminalControl(result.lines)
         lastText = text
+        lastTruncated = result.truncated
+        Object.assign(liveOutputs, parseCommandOutputs(text, token))
         if (markerRe.test(text)) {
           sawProtocolMarker = true
           phase = 'running scheduler commands'
@@ -313,8 +326,11 @@ export default function activate(orca: OrcaWorkerApi, options?: WorkerOptions): 
           await orca.host.call('terminal.sendText', { terminalId, text: 'QUIT', enter: true }).catch(() => {})
 
           const combinedText = chunks.join('\n')
-          const outputs = parseCommandOutputs(combinedText, token)
+          const outputs = parseCommandOutputs(combinedText + '\n', token, totalLines > cappedTotal || chunkWindowTruncated || timedOutChunk > 0)
           const snapshot = combine(outputs)
+          if (Object.values(outputs).some(output => output.code === 124) && !snapshot.failed) {
+            snapshot.messages.push('A scheduler command timed out; showing partial results.')
+          }
           snapshot.workspace = context.displayName || context.workspaceId
           snapshot.refreshedAt = Date.now()
           snapshot.query = qSummary
@@ -345,7 +361,7 @@ export default function activate(orca: OrcaWorkerApi, options?: WorkerOptions): 
             snapshot.truncated = true
             snapshot.messages = snapshot.messages.filter(m => m !== NO_SCHEDULER_MSG)
             snapshot.messages.push(
-              `Scheduler output had ${totalLines} lines; read first ${cappedTotal} lines across ${chunks.length} chunks. Narrow the user or queue filter to inspect all jobs.`
+              `Scheduler output was truncated: had ${totalLines} lines; read first ${cappedTotal} lines across ${chunks.length} chunks. Narrow the user or queue filter to inspect all jobs.`
             )
           } else if (chunkWindowTruncated) {
             snapshot.truncated = true
@@ -355,7 +371,7 @@ export default function activate(orca: OrcaWorkerApi, options?: WorkerOptions): 
           return snapshot
         }
 
-        const outputs = parseCommandOutputs(text, token)
+        const outputs = { ...liveOutputs, ...parseCommandOutputs(text + (result.truncated ? '\n' : ''), token, result.truncated) }
         const finished = doneRe.test(text)
         if (finished && (Object.keys(outputs).length === COMMAND_KEYS.length || result.truncated)) {
           const snapshot = combine(outputs)
@@ -365,6 +381,9 @@ export default function activate(orca: OrcaWorkerApi, options?: WorkerOptions): 
             snapshot.truncated = true
             snapshot.messages = snapshot.messages.filter(message => message !== NO_SCHEDULER_MSG)
             snapshot.messages.push('Terminal output was truncated; narrow the user or queue filter and refresh.')
+          }
+          if (Object.values(outputs).some(output => output.code === 124) && !snapshot.failed) {
+            snapshot.messages.push('A scheduler command timed out; showing partial results.')
           }
           snapshot.workspace = context.displayName || context.workspaceId
           snapshot.refreshedAt = Date.now()
@@ -381,7 +400,7 @@ export default function activate(orca: OrcaWorkerApi, options?: WorkerOptions): 
       }
 
       // Deadline expired: salvage partial results if any job command completed cleanly.
-      const partialOutputs = parseCommandOutputs(lastText, token)
+      const partialOutputs = { ...liveOutputs, ...parseCommandOutputs(lastText + (lastTruncated ? '\n' : ''), token, lastTruncated) }
       const missing = COMMAND_KEYS.filter(key => !partialOutputs[key])
       if (Object.keys(partialOutputs).length > 0) {
         const partialSnapshot = combine(partialOutputs)
@@ -390,6 +409,10 @@ export default function activate(orca: OrcaWorkerApi, options?: WorkerOptions): 
           partialSnapshot.messages.push(
             `Scheduler query timed out after ${formatTimeoutSec(timeoutMs)} while waiting for ${missing.join(', ') || 'remaining output'}; showing partial results.`
           )
+          if (lastTruncated) {
+            partialSnapshot.truncated = true
+            partialSnapshot.messages.push('Terminal output was truncated; narrow the user or queue filter and refresh.')
+          }
           partialSnapshot.workspace = context.displayName || context.workspaceId
           partialSnapshot.refreshedAt = Date.now()
           partialSnapshot.query = qSummary
