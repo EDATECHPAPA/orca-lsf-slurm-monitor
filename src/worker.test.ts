@@ -1,3 +1,7 @@
+import { spawn } from 'node:child_process'
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { assert, hostError, test } from 'orca/testing'
 import activate, { COMMAND_KEYS, type WorkerOptions } from './worker'
 
@@ -92,7 +96,8 @@ test('returns surviving results when inline terminal output is truncated', async
           `${token}_sinfo_END_0`,
           `${token}_sinfo_ERR_BEGIN`,
           '',
-          `${token}_sinfo_ERR_END`
+          `${token}_sinfo_ERR_END`,
+          `${token}_DONE`
         ],
         truncated: true
       }
@@ -474,4 +479,56 @@ test('deduplicates concurrent identical refreshes and handles partial waiter can
   assert.equal(r2.jobs[0].id, '77')
   assert.equal(creates, 1)
   assert.equal(closed, 1)
+})
+
+
+test('generated shell emits a completed command before the next command hangs', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'scheduler-test-'))
+  writeFileSync(join(dir, 'bjobs'), "#!/bin/sh\nprintf '501|job|alice|gpu|RUN||\\n'\n", { mode: 0o755 })
+  writeFileSync(join(dir, 'bqueues'), '#!/bin/sh\nsleep 5\n', { mode: 0o755 })
+  let process: ReturnType<typeof spawn> | undefined
+  let buffer = ''
+  const run = createWorker(async (method, args) => {
+    if (method === 'workspace.readContext') return { workspaceId: 'w' }
+    if (method === 'terminal.create') {
+      process = spawn('sh', ['-c', args.command], { env: { ...globalThis.process.env, PATH: `${dir}:${globalThis.process.env.PATH}` }, detached: true })
+      process.stdout!.on('data', data => { buffer += data.toString() })
+      return { terminalId: 't' }
+    }
+    if (method === 'terminal.read') return { lines: buffer.split('\n'), truncated: false }
+    if (method === 'terminal.close') { if (process?.pid) globalThis.process.kill(-process.pid, 'SIGKILL'); return {} }
+  }, { timeoutMs: 300, pollIntervalMs: 10, maxPollIntervalMs: 20 })
+  try {
+    const result = await run()
+    assert.equal(result.jobs[0].id, '501')
+    assert.match(result.messages.join(' '), /timed out.*partial results/i)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('salvages complete job lines when the 20000 line cap cuts off the end marker', async () => {
+  let command = ''
+  let buffer: string[] = []
+  let payload: string[] = []
+  const run = createWorker(async (method, args) => {
+    if (method === 'workspace.readContext') return { workspaceId: 'w' }
+    if (method === 'terminal.create') {
+      command = args.command
+      const token = extractToken(command)
+      payload = formatCommandOutput(token, { bjobs: { code: 0, out: Array.from({ length: 21000 }, (_, i) => `${i + 1}|job|alice|gpu|RUN||`) } })
+      buffer = [`${token}_CHUNKED_${payload.length}`]
+      return { terminalId: 't' }
+    }
+    if (method === 'terminal.sendText') {
+      const match = String(args.text).match(/^CHUNK:(\d+):(\d+):(\d+)$/)
+      if (match) buffer = [`${extractToken(command)}_CHUNK_${match[1]}_BEGIN`, ...payload.slice(Number(match[2]) - 1, Number(match[3])), `${extractToken(command)}_CHUNK_${match[1]}_END`]
+      return {}
+    }
+    if (method === 'terminal.read') return { lines: buffer, truncated: false }
+    if (method === 'terminal.close') return {}
+  }, { pollIntervalMs: 1 })
+  const result = await run()
+  assert.equal(result.failed, false)
+  assert.equal(result.jobs.length, 19999)
+  assert.equal(result.truncated, true)
+  assert.match(result.messages.join(' '), /truncated/i)
 })
